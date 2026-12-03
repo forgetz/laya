@@ -35,6 +35,7 @@ from .common import (
     collate_items,
     answer_confidence,
     confidence_from_probs,
+    check_batch_size,
     _resolve_noul_labels,
     _reuse_question_tokens,
     _disable_question_token_reuse,
@@ -498,7 +499,54 @@ def _option_logits(logits, items, offset):
     return [logits[offset + j, : len(item["markers"])] for j, item in enumerate(items)]
 
 
-class Agent(HookRegistry):
+
+#: Options that only mean something for the classic encoder checkpoints. Passing any of them keeps
+#: `laya.Agent()` / `laya.load()` on the classic model rather than vega.
+_CLASSIC_ONLY = ("subfolder", "fast", "compile", "backend", "expected_sha256", "lang_temperatures",
+                 "compile_warmup", "compile_cache", "compile_mode", "onnx_path")
+_warned_no_vegaml = []
+
+
+def wants_vega(args=(), kwargs=None) -> bool:
+    """Whether a `laya.Agent(...)` / `laya.load(...)` call gets vega. vega is the default since 0.5.0;
+    the classic encoder when the call names a checkpoint, says `vegaml=False` or passes a classic-only
+    option. With vegaml not importable the default falls back to the classic encoder, with one
+    warning."""
+    kwargs = kwargs or {}
+    choice = kwargs.get("vegaml")
+    if choice is False:
+        return False
+    if choice is not None:
+        return True
+    if (args and args[0] is not None) or kwargs.get("model_id_or_path") is not None:
+        return False
+    if any(k in kwargs for k in _CLASSIC_ONLY):
+        return False
+    import importlib.util
+
+    if importlib.util.find_spec("vegaml") is None:
+        if not _warned_no_vegaml:
+            _warned_no_vegaml.append(True)
+            import warnings
+
+            warnings.warn("vegaml is not installed, so laya.Agent() loads the classic encoder; "
+                          "pip install -U laya brings vega, the default since 0.5.0", stacklevel=3)
+        return False
+    return True
+
+class _AgentMeta(type):
+    """Since 0.5.0 `laya.Agent(...)` with no checkpoint named loads the new engine (VegaAgent). Decided
+    at the call rather than in __new__, so `Agent.__new__(Agent)` keeps making a bare classic agent."""
+
+    def __call__(cls, *args, **kwargs):
+        if cls is Agent and "vegaml" not in kwargs and wants_vega(args, kwargs):
+            from .vega import VegaAgent
+
+            return VegaAgent(*args, **kwargs)
+        return super().__call__(*args, **kwargs)
+
+
+class Agent(HookRegistry, metaclass=_AgentMeta):
     """System 1 decision model runtime: fast, non-autoregressive, calibrated decisions.
 
     `dtype` is the autocast target, not the precision of every call. On MPS a call
@@ -533,6 +581,19 @@ class Agent(HookRegistry):
     _reduce_overhead = False
     _gate = _InferenceGate()
 
+    def __new__(cls, *args, **kwargs):
+        # `laya.Agent(vegaml=True)` builds a VegaAgent: vegaml's engine behind laya's surface.
+        # The dispatch is here rather than in a factory so that the one argument is the whole
+        # change for a caller, and `isinstance(agent, laya.Agent)` stays true either way.
+        # VegaAgent overrides __new__ itself, so there is no recursion through this branch.
+        # The 0.5.0 default (no checkpoint named: the new engine) is decided in _AgentMeta.__call__,
+        # so `Agent.__new__(Agent)` still makes a bare classic agent.
+        vegaml = kwargs.get("vegaml")
+        if vegaml is not None and vegaml is not False and cls is Agent:
+            from .vega import VegaAgent
+            return VegaAgent.__new__(VegaAgent)
+        return object.__new__(cls)
+
     def __init__(
         self,
         model_id_or_path: str = "convaiinnovations/laya",
@@ -555,8 +616,13 @@ class Agent(HookRegistry):
         compile_warmup: bool = True,
         compile_cache: bool = False,
         compile_mode: str = "default",
+        vegaml: Union[bool, str, None] = None,
     ):
         """Load a Laya checkpoint.
+
+        `vegaml=True` (or a size, Hub id or directory) loads vegaml's engine instead and returns
+        a :class:`laya.vega.VegaAgent`; see that module. On this path the argument is accepted
+        so that `vegaml=False`/`None` are legal and mean the ordinary checkpoint.
 
         `backend` selects "eager", "auto", "compile" or "tilelang"; see `laya.backends`.
         It takes precedence over `fast` and `compile`. Omit it to keep those legacy flags.
@@ -667,7 +733,12 @@ class Agent(HookRegistry):
                 f"(e.g. 'convaiinnovations/laya') or a directory your own training run wrote."
             )
 
-        with open(cfg_path) as f:
+        # `utf-8-sig`: a `rl_agent_config.json` written or re-saved by a Windows editor starts with
+        # a UTF-8 BOM, which the locale default keeps as U+FEFF, so the whole checkpoint was
+        # refused with `Unexpected UTF-8 BOM (decode using utf-8-sig)` -- while
+        # `laya/evidence.py:195` reads the very same artifact. Also pins the encoding, which the
+        # bare `open` left to the platform. A file without a BOM reads identically.
+        with open(cfg_path, encoding="utf-8-sig") as f:
             self.cfg = json.load(f)
         self.parallel_options = uses_parallel_layout(self.cfg)
 
@@ -973,14 +1044,24 @@ class Agent(HookRegistry):
         be warmed manually. `fast=True` builds its kernels and CUDA graphs per shape bucket on
         first use; calling this before serving moves that cost out of the first requests.
         With the stock forward it is a few ordinary forward passes. `shapes` is a list
-        of (rows, tokens, markers); tokens are capped at the agent's `max_len`. Nothing is
+        of (rows, tokens, markers); tokens are capped at the agent's `max_len`, and markers at
+        the `max_len - 2` positions a row that wide has room for. Nothing is
         returned to or recorded for any caller, and hooks do not run.
         """
         max_len = int(self.cfg.get("max_len", 512))
         fill = self.tok.cls_token_id or 0
         t0 = time.perf_counter()
         for rows, tokens, markers in (self.WARMUP_SHAPES if shapes is None else shapes):
-            tokens = max(markers + 2, min(int(tokens), max_len))
+            # `max_len` is the ceiling this method documents, so it is applied last. `markers + 2`
+            # is a floor, not an override: the marker positions below are 1..markers, so they only
+            # fit a row of at least that width -- and taking the max afterwards let a wide-marker
+            # shape walk straight through the ceiling. Measured on a checkpoint with max_len=64,
+            # `warmup(shapes=[(1, 64, 64)])` submitted 66 tokens and the forward raised
+            # "The expanded size of the tensor (66) must match the existing size (64)".
+            # The markers are narrowed to what the checkpoint can hold first, and the row is then
+            # at least as wide as they need and never wider than `max_len`.
+            markers = max(1, min(int(markers), max_len - 2))
+            tokens = min(max(markers + 2, int(tokens)), max_len)
             self._infer({
                 "input_ids": torch.full((rows, tokens), fill, dtype=torch.long),
                 "attention_mask": torch.ones((rows, tokens), dtype=torch.long),
@@ -1489,7 +1570,9 @@ class Agent(HookRegistry):
                     The same `questions` are evaluated against every state.
             questions: Question definitions, exactly as accepted by `system_one`.
             batch_size: Optional cap on states per forward pass. `None` sends them all in one pass;
-                        set it to bound peak memory when batching many or long states.
+                        set it to bound peak memory when batching many or long states. A `float`,
+                        a `str` or a `bool` is refused by name -- the count is spent as a `range()`
+                        step, and `0` or a negative integer means the same "no cap" as `None`.
             hooks (HookArg): Per-call hooks, appended after any installed on the Agent.
                     See `laya.hooks`.
             on_predict_start (PredictHookArg): A per-call start hook. It may rewrite the
@@ -1512,6 +1595,7 @@ class Agent(HookRegistry):
             aligned with `states` by index.
         """
         mc = check_min_confidence(min_confidence) if min_confidence is not None else None
+        batch_size = check_batch_size(batch_size)
         active = compose_hooks(self.hooks, hooks, on_predict_start, on_predict_end)
         raise_errors = self.hooks_raise if hooks_raise is None else bool(hooks_raise)
         timeout = self.hooks_timeout if hooks_timeout is None else validate_timeout(hooks_timeout)
@@ -2132,7 +2216,10 @@ class Agent(HookRegistry):
         not clamped, they are refused with a `ValueError` naming the field, because an
         out-of-range binning value would move a confidence with nothing to fall back to.
         """
-        with open(path) as f:
+        # `utf-8-sig` and an explicit encoding for the same reason as the checkpoint config above:
+        # a calibration file re-saved by a Windows editor carries a BOM and was refused as broken
+        # JSON, and the bare `open` left the encoding to the platform.
+        with open(path, encoding="utf-8-sig") as f:
             payload = json.load(f)
         apply_calibration_payload(self, payload)
 
@@ -2162,9 +2249,10 @@ def _is_local_checkpoint_arg(model_id_or_path: str) -> bool:
 
 if TYPE_CHECKING:  # pragma: no cover - the annotation below is the only use
     from .onnx_agent import ONNXAgent
+    from .vega import VegaAgent
 
 
-def load(model_id_or_path: str = "convaiinnovations/laya", device: Optional[str] = None,
+def load(model_id_or_path: Optional[str] = None, device: Optional[str] = None,
          token: Optional[str] = None, subfolder: Optional[str] = None, fast: bool = False,
          compile: bool = False,
          revision: Optional[str] = None, expected_sha256: Optional[Dict[str, str]] = None,
@@ -2174,8 +2262,13 @@ def load(model_id_or_path: str = "convaiinnovations/laya", device: Optional[str]
          hooks_timeout: Optional[float] = None,
          calibration: Optional[str] = None, backend: Optional[str] = None,
          onnx_path: Optional[str] = None, compile_warmup: bool = True,
-         compile_cache: bool = False, compile_mode: str = "default") -> Union[Agent, "ONNXAgent"]:
+         compile_cache: bool = False, compile_mode: str = "default",
+         vegaml: Union[bool, str, None] = None) -> Union[Agent, "ONNXAgent", "VegaAgent"]:
     """Load a Laya agent.
+
+        laya.load()                                                   # vega, the default since 0.5.0
+        laya.load(vegaml=True)                                        # the same, said explicitly
+        laya.load(vegaml="4b")                                        # a larger reader
 
     `subfolder` picks one checkpoint out of a repo that bundles several:
 
@@ -2193,13 +2286,52 @@ def load(model_id_or_path: str = "convaiinnovations/laya", device: Optional[str]
     Anything else (a Hub repo id, a local directory) is passed to `Agent` unchanged.
 
     `backend` selects "auto", "eager", "compile", "tilelang" or "onnx". ONNX returns
-    the existing `ONNXAgent`, with `onnx_path` (default "laya.onnx").
+    the existing `ONNXAgent`, with `onnx_path` (default "laya.onnx"); `onnx_path` selects
+    nothing on its own, so passing it without `backend="onnx"` is a `ValueError`.
     Other backends use `Agent`; an explicit backend takes precedence over the legacy flags.
+    The PyTorch-only options (`device`, `fast`, `compile`, `compile_warmup`, `compile_cache`,
+    `compile_mode`) are refused with a `ValueError` alongside "onnx" rather than dropped.
 
     `revision`/`expected_sha256` pin and verify the downloaded artifacts; see `Agent`.
     `hooks` / `on_predict_start` / `on_predict_end` observe or shape every prediction; see
     `laya.hooks`. `calibration` is the same optional JSON path accepted by `Agent`.
     """
+    if vegaml is not None and vegaml is not False:
+        # vega asked for by name: the vega branch below would drop a classic-only option, so refuse it.
+        # locals() is still just the arguments here, so every name in _CLASSIC_ONLY is checked.
+        _refuse_classic_only(locals())
+    # vega is the default since 0.5.0: no checkpoint named and no classic-only option. Name one
+    # ("laya", "multilingual", "typed-decisions", a repo or a directory), or vegaml=False, for the
+    # classic encoder.
+    classic_opts = {k: v for k, v in (("subfolder", subfolder), ("fast", fast), ("compile", compile),
+                                      ("backend", backend), ("onnx_path", onnx_path),
+                                      ("expected_sha256", expected_sha256),
+                                      ("lang_temperatures", lang_temperatures)) if v}
+    # The compile options are the three in `_CLASSIC_ONLY` whose default is not falsy, so for them
+    # "the caller passed it" is "it differs from the default" and not truthiness. Filtered by `v`
+    # alone, `compile_cache=True` and `compile_warmup=False` came back through the vega
+    # constructor while the same arguments to `Agent(...)` selected the classic encoder, and
+    # `compile_mode` -- whose default "default" is truthy -- would have dragged every `load()` off
+    # vega. Comparing against the default is as close as this can get without changing the
+    # signature's documented defaults into sentinels: spelling out the default value reads as
+    # "nothing asked for" here, where `Agent(...)` sees the keyword and goes classic.
+    classic_opts.update({k: v for k, v, unset in (("compile_warmup", compile_warmup, True),
+                                                  ("compile_cache", compile_cache, False),
+                                                  ("compile_mode", compile_mode, "default"))
+                         if v != unset})
+    if wants_vega((model_id_or_path,), dict(classic_opts, vegaml=vegaml)):
+        vegaml = vegaml or True
+    if model_id_or_path is None:
+        model_id_or_path = "convaiinnovations/laya"
+    if vegaml is not None and vegaml is not False:
+        # vegaml's engine behind laya's surface; everything laya-specific below (registry names,
+        # ONNX, TileLang, torch.compile) is about ModernBERT checkpoints and does not apply.
+        from .vega import VegaAgent
+        return VegaAgent(model_id_or_path if model_id_or_path != "convaiinnovations/laya" else None,
+                         device=device, token=token, vegaml=vegaml, revision=revision, hooks=hooks,
+                         on_predict_start=on_predict_start, on_predict_end=on_predict_end,
+                         hooks_raise=hooks_raise, hooks_concurrent=hooks_concurrent,
+                         hooks_timeout=hooks_timeout)
     # A registry name or alias resolves to the same (repo, subfolder) the Router would
     # pick, instead of being handed to the Hub as a repo id. A caller who spelled out a
     # subfolder is loading that subfolder of whatever repo they named, so the name is only
@@ -2216,7 +2348,41 @@ def load(model_id_or_path: str = "convaiinnovations/laya", device: Optional[str]
     if backend is not None:
         from .backends import normalise
         backend = normalise(backend)
+    if onnx_path is not None and backend != "onnx":
+        # `onnx_path` is read inside the ONNX branch only, so without `backend="onnx"` it was
+        # silently discarded and a torch `Agent` was built -- which then failed on the weights
+        # file the caller deliberately does not have:
+        # `FileNotFoundError: Incompatible model: 'model.safetensors' not found in ...`, an error
+        # about a file nobody asked for, with nothing pointing at the argument that was ignored.
+        # It already counts as a classic-only option (it suppresses vega), so the one thing left
+        # is to say that it selects nothing by itself.
+        raise ValueError(
+            "onnx_path=%r needs backend='onnx'; on any other backend load() builds a PyTorch "
+            "Agent from the checkpoint's weights and the graph is never read. Pass "
+            "backend='onnx', or drop onnx_path." % (onnx_path,))
     if backend == "onnx":
+        # `ONNXAgent` takes the Hub-side options only, and this branch forwards exactly those, so
+        # every torch-only option used to be accepted here and then dropped -- no error, no
+        # warning, and for `device` not even an attribute to read back. The same values on the
+        # torch path below are checked (`compile_mode` raises, an absent CUDA device warns), and
+        # `device` is the one that can change an answer's cost rather than just being ignored:
+        # the session's execution provider comes from what onnxruntime reports available, so
+        # `device="cpu"` against a CUDA-enabled onnxruntime ran on the GPU in silence. Name the
+        # offenders instead of discarding them. A value equal to the default is not "passed":
+        # `load()` has no sentinels, so only a value the caller can only have chosen counts.
+        torch_only = [name for name, value, default in (("device", device, None),
+                                                        ("fast", fast, False),
+                                                        ("compile", compile, False),
+                                                        ("compile_warmup", compile_warmup, True),
+                                                        ("compile_cache", compile_cache, False),
+                                                        ("compile_mode", compile_mode, "default"))
+                      if value != default]
+        if torch_only:
+            raise ValueError(
+                "backend='onnx' does not accept %s: these configure the PyTorch runtime "
+                "(torch.compile, the TileLang fast path, the torch device) and onnxruntime "
+                "uses none of them -- it picks its own execution provider. Drop them, or load "
+                "this checkpoint without backend='onnx'." % ", ".join(torch_only))
         from .onnx_agent import ONNXAgent
         return ONNXAgent(model_id_or_path, onnx_path=onnx_path or "laya.onnx",
                          token=token, subfolder=subfolder, revision=revision, expected_sha256=expected_sha256,
@@ -2232,3 +2398,18 @@ def load(model_id_or_path: str = "convaiinnovations/laya", device: Optional[str]
                  hooks=hooks, on_predict_start=on_predict_start, on_predict_end=on_predict_end,
                  hooks_raise=hooks_raise, hooks_concurrent=hooks_concurrent,
                  hooks_timeout=hooks_timeout, calibration=calibration, **options)
+
+
+def _refuse_classic_only(options) -> None:
+    """Refuse a classic-only option on the vega path rather than drop it: vega uses none of them, and
+    a caller whose `expected_sha256` vanished would believe a download was verified that never was.
+    A value equal to the classic default does not count as passed."""
+    import inspect
+
+    signature = inspect.signature(Agent.__init__).parameters
+    # onnx_path belongs to load(backend="onnx") rather than Agent; its default there is None.
+    passed = [k for k in _CLASSIC_ONLY
+              if k in options and options[k] != (signature[k].default if k in signature else None)]
+    if passed:
+        raise ValueError("vega does not use classic-encoder options (got %s); pass vegaml=False to load "
+                         "the classic encoder, or leave them out" % ", ".join(passed))

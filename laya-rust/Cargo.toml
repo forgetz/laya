@@ -7,6 +7,7 @@ members = ["samples/laya-sample", "samples/laya-benchmark", "samples/laya-routin
 name = "laya-onnx"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.92"
 description = "Rust port of the Laya Python SDK: run Laya decision models locally on ONNX Runtime"
 license = "Apache-2.0"
 repository = "https://github.com/NandhaKishorM/laya"
@@ -34,9 +35,9 @@ ureq = { version = "3", optional = true }
 # with `ort-sys`'s prebuilt ONNX Runtime binaries (/MD) on Windows. `esaxx_fast` only accelerates
 # the BPE trainer/encoder; dropping it changes performance, not tokenization output.
 tokenizers = { version = "0.23", default-features = false, features = ["onig", "progressbar"] }
-# `ort`: latest 2.x (still pre-1.0 upstream); default features include `download-binaries`, which
-# fetches a prebuilt CPU ONNX Runtime at build time so no system install is required.
-ort = "2.0.0-rc.13"
+# Pin the prerelease API for downstream builds without our lockfile. Linking and the
+# prebuilt CPU runtime are controlled separately by the `download-binaries` feature.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "api-27"] }
 # Routing port (`language_detection.rs`): Python's `str.isalpha()` is Unicode general category
 # L* only, which `char::is_alphabetic` does not match (it also accepts combining marks). This
 # crate gives a direct category lookup instead of hand-rolling Unicode tables.
@@ -59,9 +60,16 @@ tempfile = "3"
 
 [features]
 # Opt-in artifact download (HuggingFace Hub), via `ureq` (TLS through its default `rustls`
-# feature, so no system OpenSSL is needed). On by default.
-default = ["download"]
+# feature, so no system OpenSSL is needed). On by default, together with `download-binaries`,
+# which is the prebuilt ONNX Runtime fetch — the same two things a default build did before
+# linking was optional.
+default = ["download", "download-binaries"]
 download = ["dep:ureq"]
+# ort's linking defaults, as one feature. Opt out with `--no-default-features`.
+download-binaries = ["ort/download-binaries", "ort/tls-native", "ort/copy-dylibs"]
+# Load the ONNX Runtime shared library at runtime (`ORT_DYLIB_PATH`) instead of linking one.
+# Use with default features off: `--no-default-features --features load-dynamic`.
+load-dynamic = ["ort/load-dynamic"]
 # GPU execution providers, forwarded to `ort`'s own features of the same name.
 cuda = ["ort/cuda"]
 directml = ["ort/directml"]

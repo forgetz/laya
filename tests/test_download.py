@@ -42,6 +42,30 @@ class _NoRuntime:
     built, so nothing here is ever called."""
 
 
+class _StubRuntime:
+    """A fuller stand-in for onnxruntime: enough module surface for `ONNXAgent.__init__` to
+    build a session object. onnxruntime is optional for a plain checkout, so the real package
+    is not required to pin what the agent does with the session it ends up holding."""
+
+    class GraphOptimizationLevel:
+        ORT_ENABLE_ALL = "all"
+
+    class SessionOptions:
+        graph_optimization_level = None
+
+    class InferenceSession:
+        def __init__(self, path, sess_options=None, providers=None):
+            self.path = path
+            self.providers = list(providers or [])
+
+        def get_providers(self):
+            return self.providers
+
+    @staticmethod
+    def get_available_providers():
+        return ["CPUExecutionProvider"]
+
+
 class DownloadTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -353,13 +377,86 @@ class DownloadTests(unittest.TestCase):
         #                    reports and takes no override; a different asymmetry, with its
         #                    own fix.
         not_for_onnxruntime = {"fast", "compile", "device", "backend",
-                               "compile_warmup", "compile_cache", "compile_mode"}
+                               "compile_warmup", "compile_cache", "compile_mode",
+                               "vegaml"}  # selects a different engine, like backend
         agent_side = (set(inspect.signature(Agent.__init__).parameters)
                       - {"self", "model_id_or_path"} - not_for_onnxruntime)
         onnx_side = set(inspect.signature(ONNXAgent.__init__).parameters) - {"self"}
         missing = agent_side - onnx_side
         self.assertEqual(missing, set(),
                          "ONNXAgent cannot set: %s" % ", ".join(sorted(missing)))
+
+    def test_onnx_agent_reports_a_misspelled_option_layout_as_a_bad_config(self):
+        # The layout check compared against "sequential" by hand, so a typo got the message
+        # written for the *parallel* layout: it blamed the ONNX runtime and sent the caller to
+        # `laya.Agent`, which refuses the very same config through `uses_parallel_layout`. Pin
+        # both halves -- a typo reads as a typo, and a valid-but-unsupported layout still names
+        # this backend -- and pin that the two runtimes agree about the typo.
+        for layout, expected in (("sequentail", "option_layout must be one of sequential, parallel, "
+                                                "got 'sequentail'"),
+                                 ("", "option_layout must be one of sequential, parallel, got ''"),
+                                 ("parallel", "is not supported by the ONNX runtime")):
+            with self.subTest(layout=layout):
+                with tempfile.TemporaryDirectory() as snapshot:
+                    (Path(snapshot) / "rl_agent_config.json").write_text(json.dumps({
+                        "encoder": "unused/offline", "head_layers": 0, "act_costs": {"act": 0},
+                        "max_len": 64, "head_max_len": 32, "option_layout": layout,
+                    }))
+                    # The layout is read before the graph file is opened, so an absent
+                    # `onnx_path` cannot mask the error under test.
+                    with patch.dict(sys.modules, {"onnxruntime": _NoRuntime}):
+                        with self.assertRaises(ValueError) as caught:
+                            ONNXAgent(snapshot, onnx_path=str(self.repo / "absent.onnx"))
+                    self.assertIn(expected, str(caught.exception))
+                    if layout != "parallel":
+                        # A broken config must not advertise the other runtime as the way out.
+                        self.assertNotIn("laya.Agent", str(caught.exception))
+                        with self.assertRaises(ValueError) as torch_side:
+                            Agent(snapshot, device="cpu")
+                        self.assertEqual(str(torch_side.exception), str(caught.exception))
+
+    def test_onnx_agent_is_a_context_manager_that_releases_the_session(self):
+        # `Agent` is a context manager, so `with laya.load(...) as agent:` is the documented
+        # shape -- `examples/evals/teacher_agreement.py:211` is written that way. `ONNXAgent`
+        # was not one, so swapping the backend raised `TypeError: 'ONNXAgent' object does not
+        # support the context manager protocol` right at the `with`, and the session (whose
+        # CUDA arena is the memory this runtime holds) had no release hook at all.
+        graph = self.repo / "stub.onnx"
+        graph.write_bytes(b"")
+        with patch.dict(sys.modules, {"onnxruntime": _StubRuntime}):
+            with load(str(self.repo), backend="onnx", onnx_path=str(graph)) as entered:
+                self.assertIsInstance(entered, ONNXAgent)
+                self.assertIsNotNone(entered.session)
+            # `Agent.__exit__` drops `self.model`; this drops the session that holds the memory.
+            self.assertIsNone(entered.session)
+            # Idempotent, and -- like `Agent.__exit__`, which also returns False -- it never
+            # swallows the body's exception.
+            self.assertIs(entered.__exit__(None, None, None), False)
+            with self.assertRaises(RuntimeError):
+                with ONNXAgent(str(self.repo), onnx_path=str(graph)) as inner:
+                    raise RuntimeError("from the body")
+            self.assertIsNone(inner.session)
+
+    def test_onnx_agent_repr_names_the_checkpoint_and_the_execution_provider(self):
+        # `Agent.__repr__` names its model id and device; `ONNXAgent` inherited object's, so a
+        # logged or echoed agent read as `<laya.onnx_agent.ONNXAgent object at 0x...>` -- which
+        # identifies neither the checkpoint nor where it runs. The ONNX counterpart of `device=`
+        # is the provider onnxruntime actually chose: there is no `device=` to echo back, and the
+        # provider is what tells a CPU session from a CUDA one.
+        graph = self.repo / "stub.onnx"
+        graph.write_bytes(b"")
+        with patch.dict(sys.modules, {"onnxruntime": _StubRuntime}):
+            agent = ONNXAgent(str(self.repo), onnx_path=str(graph))
+            self.assertEqual(repr(agent),
+                             "ONNXAgent(model_id=%r, provider=CPUExecutionProvider)" % str(self.repo))
+            # Still reprs once `__exit__` has released the session, as `Agent.__repr__` does
+            # without a device.
+            agent.__exit__(None, None, None)
+            self.assertEqual(repr(agent), "ONNXAgent(model_id=%r, provider=None)" % str(self.repo))
+        # The shape it mirrors, read off the PyTorch side rather than restated as a literal.
+        torch_side = repr(load(str(self.repo), device="cpu"))
+        for field in ("Agent(", "model_id=", "device="):
+            self.assertIn(field, torch_side)
 
     def test_onnx_agent_forwards_the_token_to_the_download(self):
         # `token` is only useful if it reaches snapshot_download. Drive the real constructor
@@ -397,6 +494,70 @@ class DownloadTests(unittest.TestCase):
                     with self.assertRaises(FileNotFoundError):
                         ONNXAgent("test/private-model", onnx_path=str(self.repo / "absent.onnx"))
                     self.assertEqual(download.call_args.kwargs["token"], "env-token")
+
+    def test_load_refuses_the_torch_only_options_alongside_backend_onnx(self):
+        # `load()`'s ONNX branch forwards the Hub-side options only, so each of these was
+        # accepted and then dropped: no error, no warning, and for `device` not even an
+        # attribute to read back -- while onnxruntime picks its execution provider from what
+        # it reports available, so `device="cpu"` against a CUDA-enabled onnxruntime ran on
+        # the GPU in silence. Each one is now named in a ValueError. `ONNXAgent` is patched to
+        # raise so an option that stops being refused fails here instead of building an agent.
+        torch_only = {"device": "cuda:99", "fast": True, "compile": True,
+                      "compile_warmup": False, "compile_cache": True, "compile_mode": "nonsense"}
+        for name, value in torch_only.items():
+            with self.subTest(option=name):
+                with patch("laya.onnx_agent.ONNXAgent",
+                           side_effect=AssertionError("ONNXAgent was built")):
+                    with self.assertRaises(ValueError) as caught:
+                        load(str(self.repo), backend="onnx",
+                             onnx_path=str(self.repo / "model.onnx"), **{name: value})
+                self.assertIn(name, str(caught.exception))
+                self.assertIn("backend='onnx'", str(caught.exception))
+        # All of them at once: the message names every offender, not just the first found.
+        with patch("laya.onnx_agent.ONNXAgent", side_effect=AssertionError("ONNXAgent was built")):
+            with self.assertRaises(ValueError) as caught:
+                load(str(self.repo), backend="onnx", **torch_only)
+        for name in torch_only:
+            self.assertIn(name, str(caught.exception))
+        # The defaults are not "passed": spelling one out must still load, since `load()` has
+        # no sentinels and cannot tell a default-valued argument from an omitted one.
+        with patch("laya.onnx_agent.ONNXAgent", return_value="onnx-object"):
+            self.assertEqual(load(str(self.repo), backend="onnx", device=None, fast=False,
+                                  compile=False, compile_warmup=True, compile_cache=False,
+                                  compile_mode="default"), "onnx-object")
+        # And they stay accepted on the torch path, which is what checks or warns about them.
+        self.assertIsInstance(load(str(self.repo), device="cpu", compile_warmup=False), Agent)
+
+    def test_load_refuses_onnx_path_without_the_onnx_backend(self):
+        # `onnx_path` is read inside load()'s `backend == "onnx"` branch only, so without that
+        # backend it was dropped and a torch `Agent` built from the checkpoint's weights --
+        # which, for the caller who has a graph and no `model.safetensors`, surfaced as
+        # `FileNotFoundError: Incompatible model: 'model.safetensors' not found in ...`:
+        # an error about a file they deliberately do not have, naming nothing they passed.
+        graph = str(self.repo / "model.onnx")
+        for kwargs in ({}, {"backend": "eager"}, {"backend": "auto"}, {"backend": "compile"}):
+            with self.subTest(**kwargs):
+                with self.assertRaises(ValueError) as caught:
+                    load(str(self.repo), device="cpu", onnx_path=graph, **kwargs)
+                self.assertIn("onnx_path", str(caught.exception))
+                self.assertIn("backend='onnx'", str(caught.exception))
+                # The weights file the old error blamed is not what went wrong.
+                self.assertNotIn("model.safetensors", str(caught.exception))
+        # A checkpoint directory with no weights at all took the same wrong branch; the error
+        # now names the ignored argument instead of the absent file.
+        with tempfile.TemporaryDirectory() as bare:
+            (Path(bare) / "rl_agent_config.json").write_text(json.dumps({
+                "encoder": "unused/offline", "head_layers": 0, "act_costs": {"act": 0},
+                "max_len": 64, "head_max_len": 32,
+            }))
+            with self.assertRaises(ValueError) as caught:
+                load(bare, onnx_path="laya.onnx")
+            self.assertIn("onnx_path", str(caught.exception))
+        # Spelled out together it still routes to ONNX, and omitting it still loads torch.
+        with patch("laya.onnx_agent.ONNXAgent", return_value="onnx-object") as built:
+            self.assertEqual(load(str(self.repo), backend="onnx", onnx_path=graph), "onnx-object")
+            self.assertEqual(built.call_args.kwargs["onnx_path"], graph)
+        self.assertIsInstance(load(str(self.repo), device="cpu"), Agent)
 
     def test_load_routes_onnx_to_onnxagent_and_everything_else_to_agent(self):
         # The reference page called `laya.load` "a shortcut for `Agent(...)`" without

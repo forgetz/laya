@@ -18,6 +18,7 @@ from laya.common import (
     _reuse_question_tokens,
     answer_confidence,
     build_sequence,
+    check_batch_size,
     collapsed_options,
     confidence_from_probs,
     encode_text,
@@ -27,6 +28,7 @@ from laya.common import (
     window_batch_cap,
     window_budget,
     temp_bucket,
+    uses_parallel_layout,
     temperature_rejected,
     unpermute_probs,
     TEMP_MIN,
@@ -190,7 +192,20 @@ class ONNXAgent(HookRegistry):
 
         with open(cfg_path) as f:
             self.cfg = json.load(f)
-        if self.cfg.get("option_layout", "sequential") != "sequential":
+        # Read the layout through the shared helper rather than comparing against "sequential"
+        # here: a *misspelled* value is a broken config, not a layout this backend lacks, and the
+        # inequality answered both with the message below -- which blames the runtime and sends the
+        # caller to `laya.Agent`, where the same helper refuses the checkpoint outright. Routing
+        # through it keeps one spelling table and gives a typo the error it has on the torch path.
+        try:
+            parallel_options = uses_parallel_layout(self.cfg)
+        except RuntimeError:
+            # The helper also gates the parallel layout on transformers>=5, whose per-layer-type
+            # mask argument the *torch* encoder needs. That version says nothing about this
+            # backend -- the exported graph refuses the layout on either transformers -- so report
+            # the unsupported layout instead of a version requirement this load never had.
+            parallel_options = True
+        if parallel_options:
             # The exported graph takes the five sequential-layout inputs only, so it would run this
             # checkpoint without the masks it was trained with.
             raise ValueError("option_layout=%r is not supported by the ONNX runtime; load this "
@@ -236,6 +251,11 @@ class ONNXAgent(HookRegistry):
             self.session = ort.InferenceSession(onnx_path, sess_options=so, providers=["CPUExecutionProvider"])
 
         self.temperature_raw = self.cfg.get("temperature", [1.0, 1.0, 1.0])
+        # Decoding indexes by question type; reject an incompatible shape at load, as Agent does.
+        if not isinstance(self.temperature_raw, (list, tuple)) or len(self.temperature_raw) != 3:
+            raise ValueError(
+                "Incompatible model: %r temperature must be a list of 3 floats, got %r"
+                % (model_id_or_path, self.temperature_raw))
         self.temperature_by_options_raw = self.cfg.get("temperature_by_options", {})
         self.temperature = [clamp_temperature(t) for t in self.temperature_raw]
         self.temperature_by_options = {k: clamp_temperature(v)
@@ -262,6 +282,41 @@ class ONNXAgent(HookRegistry):
                 RuntimeWarning, stacklevel=2)
         if calibration:
             self.load_calibration(calibration)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        # `Agent` is a context manager (`agent.py:2077-2094`), so `with laya.load(...) as agent:`
+        # is the documented shape -- `examples/evals/teacher_agreement.py:211` is written that
+        # way -- and it raised `TypeError: 'ONNXAgent' object does not support the context
+        # manager protocol` the moment a caller swapped the backend. Mirror `Agent.__exit__`:
+        # drop the one heavy object this runtime owns, force a collection, swallow anything the
+        # cleanup itself raises, and return False so the `with` body's exception still
+        # propagates. The session is what holds the memory here (its CUDA arena included), and
+        # onnxruntime frees that with the session rather than through a torch allocator, so
+        # there is no `torch.cuda.empty_cache()` equivalent to call for it.
+        if getattr(self, "session", None) is not None:
+            del self.session
+            self.session = None
+        try:
+            import gc
+            gc.collect()
+        except Exception:
+            pass
+        return False
+
+    def __repr__(self) -> str:
+        # `Agent.__repr__` names its model id and the device it runs on. The ONNX equivalent of
+        # the device is the execution provider onnxruntime actually chose -- there is no
+        # `device=` to echo back, and the provider is the one thing that tells a CPU session from
+        # a CUDA one. Read it as defensively as `Agent` reads `device`: a released session (after
+        # `__exit__`) and a hand-built instance both still have to repr.
+        try:
+            provider = self.session.get_providers()[0]
+        except Exception:
+            provider = None
+        return "ONNXAgent(model_id=%r, provider=%s)" % (self.model_id, provider)
 
     def load_calibration(self, path: str) -> None:
         """Read a JSON map written by `save_calibration` onto this agent.
@@ -360,7 +415,9 @@ class ONNXAgent(HookRegistry):
                     The same `questions` are evaluated against every state.
             questions: Question definitions, exactly as accepted by `system_one`.
             batch_size: Optional cap on states per session run. `None` sends them all in one run;
-                        set it to bound peak memory when batching many or long states.
+                        set it to bound peak memory when batching many or long states. A `float`,
+                        a `str` or a `bool` is refused by name -- the count is spent as a `range()`
+                        step, and `0` or a negative integer means the same "no cap" as `None`.
             lang: Per-language temperature override applied to every state; see
                     `lang_temperatures`.
             hooks (HookArg): Per-call hooks, appended after any installed on the agent.
@@ -384,6 +441,7 @@ class ONNXAgent(HookRegistry):
             aligned with `states` by index.
         """
         mc = check_min_confidence(min_confidence) if min_confidence is not None else None
+        batch_size = check_batch_size(batch_size)
         active = compose_hooks(self.hooks, hooks, on_predict_start, on_predict_end)
         raise_errors = self.hooks_raise if hooks_raise is None else bool(hooks_raise)
         timeout = self.hooks_timeout if hooks_timeout is None else validate_timeout(hooks_timeout)

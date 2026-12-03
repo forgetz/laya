@@ -55,7 +55,9 @@ env var                    meaning                                        defaul
                            admission slot (see below)
 ``LAYA_JEV_STRICT``        if set, serve the strict Jev wire contract: no   0
                            root `routing`, no per-answer `action` /
-                           `answer_confidence`, no `confidence` on noul
+                           `answer_confidence`, no abstention gate report
+                           (`abstention`, `abstention_threshold`,
+                           `low_confidence`), no `confidence` on noul
                            answers, and `usage` reduced to
                            `input_tokens` + `output_tokens`
 ``LAYA_TOURNAMENT_GROUP``  answer a choice with more options than this   0 (off)
@@ -74,6 +76,7 @@ deferred into the functions that need them, so ``import laya.serve`` stays cheap
 and touches no GPU -- which is what keeps the Nix ``pythonImportsCheck`` honest.
 """
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -176,6 +179,11 @@ DEFAULT_MAX_TOKEN_BUDGET = 8192
 # language it reads, how many tokens it gets and where it abstains are all plain data.
 BODY_CONTROLS = ("model", "max_len", "head_max_len", "task", "lang", "lang_guess", "min_confidence")
 BODY_REFUSALS = ("hooks", "on_predict_start", "on_predict_end", "hooks_raise", "hooks_timeout")
+# `image`, `audio` and `video` are `Router.predict` arguments since 0.4.25 and route to the vega
+# lane; the HTTP body has no media encoding yet, so they are refused here rather than accepted as
+# strings and passed on, and the response says where media goes (laya.Agent(vegaml=True) locally).
+# A tuple of their own, because ``BODY_REFUSALS`` is pinned as the hook set LangChain refuses too.
+MEDIA_REFUSALS = ("image", "audio", "video")
 
 # ``Router.predict_batch`` reads two different kinds of control: call-level keyword arguments that
 # apply to the whole batch (chunking, padding, the abstention threshold) and per-request keys that
@@ -202,9 +210,12 @@ BATCH_BODY_OUT_PARAMETERS = ("diagnostics",)
 # Route-only requests cannot apply prediction budgets, abstention or batch controls.
 # Hook policy belongs to the operator, including the on_route callback itself.
 ROUTE_BODY_CONTROLS = ("model", "task", "lang", "lang_guess", "explain")
-ROUTE_BODY_REFUSALS = BODY_REFUSALS + (
+ROUTE_BODY_REFUSALS = BODY_REFUSALS + MEDIA_REFUSALS + (
     "on_route", "max_len", "head_max_len", "min_confidence", "batch_size",
     "sort_by_length", "diagnostics", "states",
+    # `Router.route` takes these two since 0.4.25: `media` names a non-text input and
+    # `allow_vega` is how `predict_batch` keeps a batch on the encoders; neither is a body control
+    "media", "allow_vega",
 )
 
 
@@ -672,6 +683,13 @@ def _refuse_body_refusals(body: Dict[str, Any]) -> None:
     from fastapi import HTTPException
 
     given = sorted(key for key in BODY_REFUSALS if key in body and body[key] is not None)
+    media = sorted(key for key in MEDIA_REFUSALS if key in body and body[key] is not None)
+    if media:
+        raise HTTPException(
+            status_code=422,
+            detail="%s cannot be sent to this endpoint, which takes text states only; images, "
+                   "recordings and clips go through laya.Agent(vegaml=True) or a Router with the "
+                   "vega lane, in the process that holds the model" % ", ".join(media))
     if given:
         raise HTTPException(
             status_code=422,
@@ -923,7 +941,8 @@ def _resolve_log_level() -> str:
     """Log level from LAYA_LOG_LEVEL, validated. Exits with a message instead of a traceback.
 
     The accepted names are uvicorn's own ``LOG_LEVELS``, not a list restated here, so the two cannot
-    drift. uvicorn lowercases the value but does not strip it, so both a typo and a value copied out
+    drift. uvicorn never strips the value, and before 0.45 it did not lowercase it either (laya allows
+    uvicorn 0.27 and later), so a typo, an uppercase name on an older uvicorn, and a value copied out
     of a ``.env`` with padding reach ``LOG_LEVELS[...]`` and die inside ``Config.configure_logging``
     with a bare ``KeyError`` naming the value -- a traceback that reads as a uvicorn bug, from the
     one variable whose sibling in this file promises a message. A blank value is "not specified",
@@ -939,6 +958,27 @@ def _resolve_log_level() -> str:
         raise SystemExit("invalid LAYA_LOG_LEVEL %r: must be one of %s"
                          % (raw.strip(), ", ".join(sorted(LOG_LEVELS))))
     return level
+
+
+def _warn_if_open_bind(host: str) -> None:
+    """Warn once at startup when listening beyond loopback with no LAYA_API_KEY.
+
+    `_authorized` in `create_app` answers True for every request when no key is set, and the bind
+    defaults to 0.0.0.0, so a bare `laya-serve` is open to anyone who can reach the machine. The
+    default stays: the Docker image and the compose files rely on it. A blank key is "not set", the
+    reading `create_app` gives it. Only whether a key exists is read here, never its value.
+    """
+    if os.environ.get("LAYA_API_KEY", ""):
+        return
+    if host.lower() == "localhost":
+        return
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return
+    except ValueError:
+        pass  # any other name can resolve to a routable address
+    _log.warning("listening on %s (not loopback) and LAYA_API_KEY is not set; "
+                 "requests are accepted without authentication", host)
 
 
 #: Values the walk in `_state_length_lower_bound_over` will examine before giving up. This bounds the
@@ -1850,9 +1890,11 @@ def main() -> None:
                     pass  # a latency hint, never a reason to drop the connection
             super().connection_made(transport)
 
+    host = os.environ.get("LAYA_HOST", "0.0.0.0")
+    _warn_if_open_bind(host)
     uvicorn.run(
         create_app(),
-        host=os.environ.get("LAYA_HOST", "0.0.0.0"),
+        host=host,
         port=_resolve_port(),
         log_level=_resolve_log_level(),
         http=NoDelayHTTPProtocol,

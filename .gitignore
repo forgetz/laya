@@ -102,3 +102,4 @@ src/*.tar
 # local checkpoint weights, kept out of the tree
 # (fetch them with: python verify/checkpoints.py --fetch)
 models/
+fit-routing/

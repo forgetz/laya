@@ -46,6 +46,36 @@ function pyJson(v: unknown): string | undefined {
   }
   return undefined;
 }
+// Python's round(x, 4) rounds the exact binary value of the double, breaking a tie to the even
+// digit. Math.round instead rounds `x * 10000`, which differs in two ways: it breaks a tie away
+// from zero, and the multiplication invents a tie where the double is not one. Both are reachable
+// from a ratio of small counts. 1 diacritic in 32 characters is 0.03125 exactly, and Python
+// reports 0.0312 where Math.round reported 0.0313. 1 in 4000 is 0.00025 only to the decimal
+// reader -- the double is 0.0002500000000000000052, above the halfway point, so Python reports
+// 0.0003 while `0.00025 * 10000` lands on 2.5 exactly and a tie rule would report 0.0002. So the
+// digits are taken from the double's own decimal expansion, where "tie" means what it means to
+// Python, and only a real tie consults the parity of the digit before it.
+export function round4(x: number): number {
+  // 20 fraction digits is not the whole expansion, and `toFixed` ROUNDS at the digit it stops on,
+  // so a double whose deciding digits sit past position 20 arrives here already rounded into a
+  // clean tie. 0.00005 is 0.000050000000000000002396..., above the halfway point, but
+  // `toFixed(20)` renders it "0.00005000000000000000": the tail reads as empty, the tie test takes
+  // the parity branch, and the answer is 0 where Python says 0.0001. The 0.00025 case in the
+  // comment above only survives because its deciding digits land ON position 20 and `toFixed`
+  // rounds them up into view. 100 is `toFixed`'s maximum and covers the full expansion of any
+  // double this is asked about, so "tie" is decided by the number rather than by a prefix of it.
+  const [whole, fraction = ""] = x.toFixed(100).split(".");
+  const kept = Number(whole + fraction.slice(0, 4).padEnd(4, "0"));
+  const rest = fraction.slice(4);
+  const first = rest.charAt(0);
+  const tail = rest.slice(1).replace(/0+$/, "");
+  if (first > "5" || (first === "5" && (tail.length > 0 || kept % 2 === 1))) {
+    return (kept + 1) / 10000;
+  }
+  return kept / 10000;
+}
+
+
 export function serializeState(state: unknown): string {
   if (typeof state === "string") return state;
   return pyJson(state) ?? String(state);
@@ -248,7 +278,8 @@ export function answerConfidence(p: number[]): number {
  * The value as CPython's `repr` renders it, for a refusal that has to name what was passed.
  *
  * Exported because `hooks.ts` needs it for the `hooks_timeout` refusals, whose messages are
- * compared against `laya/hooks.py::validate_timeout` character for character.
+ * compared against `laya/hooks.py::validate_timeout` character for character, and so a refusal
+ * raised here can name a container the way the reference names one.
  */
 export function pyRepr(v: unknown): string {
   if (typeof v === "boolean") return v ? "True" : "False";
@@ -352,12 +383,99 @@ export function checkMinConfidence(v: unknown): MinConfidence {
   return v;
 }
 
+const DECIMAL_DIGIT = /\p{Nd}/u;
+
+/**
+ * The digit value of a Unicode decimal digit.
+ *
+ * `\p{Nd}` runs are contiguous sequences of ten, so a run's first code point is its zero: ASCII
+ * takes the direct path and any other script walks back at most nine places. That is the same
+ * fact CPython reads out of its `Py_UNICODE_TODECIMAL` table, which is why `int('٢')` is 2.
+ */
+function decimalValue(ch: string): number {
+  const code = ch.codePointAt(0)!;
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  let zero = code;
+  while (zero > 0 && code - zero < 9 && DECIMAL_DIGIT.test(String.fromCodePoint(zero - 1))) zero--;
+  return code - zero;
+}
+
+/**
+ * CPython's `int()` applied to a string, or null where `int()` raises.
+ *
+ * Only decimal digits and single underscores between them are read: `' 2 '` is 2, `'1_0'` is 10
+ * and `'٢'` is 2, because `int()` reads any Unicode decimal digit. `'2.5'`, `'1e3'` and `'0x10'`
+ * are null: `int()` parses base 10 integers only, so a text that `Number()` would happily read is
+ * a refusal here.
+ */
+function intFromText(text: string): number | null {
+  const body = text.trim();
+  const negative = body.startsWith("-");
+  const digits = negative || body.startsWith("+") ? body.slice(1) : body;
+  const chars = [...digits];
+  if (chars.length === 0) return null;
+  let value = 0;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    if (ch === "_") {
+      if (i === 0 || i === chars.length - 1 || chars[i - 1] === "_") return null;
+      continue;
+    }
+    if (!DECIMAL_DIGIT.test(ch)) return null;
+    value = value * 10 + decimalValue(ch);
+  }
+  return negative ? -value : value;
+}
+
+/** Every refusal `checkMaxLoaded` makes names the value the way CPython's `repr` would. */
+function refuseMaxLoaded(v: unknown): never {
+  throw new Error(`max_loaded must be a count of checkpoints to keep resident, got ${pyRepr(v)}`);
+}
+
+/**
+ * Validate a Router residency cap the way `int()` does, so a cap the runtime cannot read is
+ * refused instead of silently turned off.
+ *
+ * `laya/router.py`'s `Router.__init__` is `max(1, int(max_loaded))`, and `int()` either yields an
+ * integer or raises -- the reference can never hold a cap it cannot compare against. `Number()`
+ * instead gives NaN for `'abc'`, `{}` or NaN, and `Math.max(1, NaN)` is NaN, so `Router._evict`'s
+ * `while (this._order.length > this.maxLoaded)` never fires and every checkpoint loaded stays
+ * resident for the life of the process: the one failure `maxLoaded` exists to prevent.
+ * `tests/router.test.ts` replays the oracle's table, measured by constructing
+ * `laya.router.Router` with each value:
+ *
+ *   refuses `'abc'` `'2.5'` `'1e3'` `'0x10'` `''` `'  '` NaN Infinity -Infinity `{}` `[]` `[3]`
+ *   reads   `'2'` and `' 2 '` as 2, `'1_0'` as 10, `'٢'` as 2, `2.7` as 2, and `-3`/`0`/`True` as 1
+ *
+ * A boolean is read rather than refused, unlike `hooks_timeout`: `int()` has no bool guard, so
+ * `max_loaded=True` is a cap of one in the reference. `null` and `undefined` never reach here --
+ * the constructor applies its `?? 2` default first, the port's convention for an unset option.
+ */
+export function checkMaxLoaded(v: unknown): number {
+  let count: number;
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) refuseMaxLoaded(v);
+    count = Math.trunc(v);
+  } else if (typeof v === "bigint") {
+    count = Math.trunc(Number(v));
+  } else if (typeof v === "boolean") {
+    count = v ? 1 : 0;
+  } else if (typeof v === "string") {
+    const read = intFromText(v);
+    if (read === null) refuseMaxLoaded(v);
+    count = read;
+  } else {
+    refuseMaxLoaded(v);
+  }
+  return Math.max(1, count);
+}
+
 export function optionBucket(answer: Record<string, unknown>): string | null {
   const qt = answer.type;
   if (qt !== "choice" && qt !== "score" && qt !== "noul") return null;
   const probs = answer.probabilities;
   let k: number;
-  if (probs && typeof probs === "object" && !Array.isArray(probs)) {
+  if (probs && typeof probs === "object" && !Array.isArray(probs) && Object.keys(probs).length > 0) {
     k = Object.keys(probs).length;
   } else if (qt === "noul") {
     k = 2;
@@ -398,6 +516,10 @@ export function resolveMinConfidence(
  * null means no usable number, never an unusable one, which is what lets the caller tell
  * "nothing to gate on" from "a gate ran".
  */
+/** Python's `isinstance(x, dict)` for a JSON-shaped value: an object that is not an array. */
+const isPlainDict = (x: unknown): x is Record<string, unknown> =>
+  typeof x === "object" && x !== null && !Array.isArray(x);
+
 function gateConfidence(answer: Record<string, unknown>): number | null {
   const primary = answer.answer_confidence;
   if (typeof primary === "number" && Number.isFinite(primary)) return primary;
@@ -423,16 +545,16 @@ function gateConfidence(answer: Record<string, unknown>): number | null {
  * left on a reused payload (#910).
  */
 export function flagLowConfidence(
-  results: Array<Record<string, unknown>> | Record<string, unknown>,
+  results: object | readonly object[],
   minConfidence: MinConfidence,
 ): void {
   const isMap = typeof minConfidence === "object" && minConfidence !== null;
   const list = Array.isArray(results) ? results : [results];
   for (const res of list) {
     const answers = res && typeof res === "object" ? (res as Record<string, unknown>).answers : null;
-    if (!answers || typeof answers !== "object") continue;
-    for (const a of Object.values(answers as Record<string, unknown>)) {
-      if (!a || typeof a !== "object") continue;
+    if (!isPlainDict(answers)) continue;
+    for (const a of Object.values(answers)) {
+      if (!isPlainDict(a)) continue;
       const ansObj = a as Record<string, unknown>;
       const conf = gateConfidence(ansObj);
       if (conf === null) {
@@ -445,6 +567,45 @@ export function flagLowConfidence(
       } else {
         delete ansObj.low_confidence;
       }
+    }
+  }
+}
+
+/**
+ * The states `applyConfidenceGate` reports, and the only ones (Python `laya.confidence.GATE_STATES`).
+ * There is no "no gate configured" member: an ungated call writes nothing, so the presence of
+ * `abstention` is what tells a caller a gate ran.
+ */
+export const GATE_STATES = ["passed", "abstained", "unevaluated"] as const;
+export type GateState = (typeof GATE_STATES)[number];
+
+/**
+ * Report the confidence gate's state on every answer a gate was applied to (Python
+ * `laya.confidence.apply_confidence_gate`).
+ *
+ * With `minConfidence` set, every answer gets `abstention` -- `"abstained"` when it is flagged,
+ * `"unevaluated"` when it carries no usable confidence, `"passed"` otherwise -- and
+ * `abstention_threshold`, the threshold its own bucket was gated at. With it null or undefined
+ * this writes nothing, so an ungated call returns exactly the payload it did before. The flag
+ * itself stays `flagLowConfidence`'s, so the boolean and the state cannot drift apart.
+ */
+export function applyConfidenceGate(
+  results: object | readonly object[],
+  minConfidence?: MinConfidence | null,
+): void {
+  if (minConfidence === null || minConfidence === undefined) return;
+  flagLowConfidence(results, minConfidence);
+  const isMap = typeof minConfidence === "object";
+  const list = Array.isArray(results) ? results : [results];
+  for (const res of list) {
+    const answers = res && typeof res === "object" ? (res as Record<string, unknown>).answers : null;
+    if (!isPlainDict(answers)) continue;
+    for (const a of Object.values(answers)) {
+      if (!isPlainDict(a)) continue;
+      const ansObj = a as Record<string, unknown>;
+      ansObj.abstention = ansObj.low_confidence ? "abstained"
+        : gateConfidence(ansObj) === null ? "unevaluated" : "passed";
+      ansObj.abstention_threshold = isMap ? resolveMinConfidence(ansObj, minConfidence) : minConfidence;
     }
   }
 }
@@ -529,6 +690,105 @@ export function checkBinningMap(m: unknown): BinningMap {
     out[name] = { bins: nBins, values: parsedValues };
   }
   return out;
+}
+
+/** A calibration file `laya.Agent.save_calibration` writes, read by `readCalibrationPayload`. */
+export interface CalibrationPayload {
+  temperature: unknown[];
+  temperatureByOptions: Record<string, unknown>;
+  binningMap: BinningMap | null;
+}
+
+/**
+ * What Python's `int()` reads from a str: an optional sign, decimal digits of any script with
+ * single underscores between, padded with what `str.isspace` calls whitespace (which takes U+0085
+ * and leaves out the BOM, unlike JS `\s`).
+ */
+const PY_SPACE = "[\\t\\n\\v\\f\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
+const PY_INT_STRING = new RegExp(`^${PY_SPACE}*[+-]?\\p{Nd}+(?:_\\p{Nd}+)*${PY_SPACE}*$`, "u");
+
+/** Python's `isinstance(x, dict)` for a value `JSON.parse` returns. */
+const isJsonObject = (x: unknown): x is Record<string, unknown> =>
+  typeof x === "object" && x !== null && !Array.isArray(x);
+
+/** Python's `type(x).__name__` for a value `JSON.parse` returns. */
+function pyTypeName(v: unknown): string {
+  if (v === null || v === undefined) return "NoneType";
+  if (typeof v === "boolean") return "bool";
+  if (typeof v === "number") return Number.isInteger(v) ? "int" : "float";
+  if (typeof v === "string") return "str";
+  return Array.isArray(v) ? "list" : "dict";
+}
+
+/**
+ * Validate a parsed calibration file the way `laya.calibrate.apply_calibration_payload` does,
+ * refusing a bad shape with the same message. The values are returned raw: temperatures are
+ * clamped by whoever installs them, while a binning value is refused here, since nothing could
+ * stand in for it. A payload with no `binning_map` reads as null, which clears an installed map.
+ */
+export function readCalibrationPayload(payload: unknown): CalibrationPayload {
+  if (!isJsonObject(payload)) {
+    throw new Error(`calibration JSON must be an object, got ${pyTypeName(payload)}`);
+  }
+  const version = payload.version;
+  const versionError = () => new Error(`calibration JSON version must be an integer, got ${pyRepr(version)}`);
+  if (version !== undefined && version !== null) {
+    if (typeof version === "number") {
+      if (!Number.isInteger(version)) throw versionError();
+    } else if (typeof version !== "string" || !PY_INT_STRING.test(version)) {
+      throw versionError();
+    }
+  }
+  const temps = payload.temperature;
+  if (!Array.isArray(temps) || temps.length !== 3) {
+    throw new Error("calibration JSON must contain temperature: [3 floats]");
+  }
+  const byOptions = payload.temperature_by_options ?? {};
+  if (!isJsonObject(byOptions)) {
+    throw new Error(
+      `calibration JSON temperature_by_options must be an object of bucket -> float, got ${pyTypeName(byOptions)}`,
+    );
+  }
+  const binning = payload.binning_map ?? null;
+  if (binning !== null) {
+    if (!isJsonObject(binning)) {
+      throw new Error(
+        `calibration JSON binning_map must be an object of bucket -> {bins, values}, got ${pyTypeName(binning)}`,
+      );
+    }
+    for (const [name, entry] of Object.entries(binning)) {
+      const at = `calibration JSON binning_map[${pyRepr(name)}]`;
+      if (!isJsonObject(entry)) {
+        throw new Error(`${at} must be an object with "bins" and "values", got ${pyTypeName(entry)}`);
+      }
+      const nBins = entry.bins;
+      const values = entry.values;
+      if (typeof nBins !== "number" || !Number.isInteger(nBins) || nBins < 1) {
+        throw new Error(`${at} must have an integer "bins" >= 1, got ${pyRepr(nBins)}`);
+      }
+      if (!Array.isArray(values) || values.length !== nBins) {
+        throw new Error(`${at} must have "values" of length "bins" (${nBins})`);
+      }
+      if (values.some((v) => typeof v !== "number")) {
+        throw new Error(`${at} values must be numbers, got ${pyRepr(values)}`);
+      }
+      for (const v of values as number[]) {
+        if (!Number.isFinite(v)) throw new Error(`${at} values must be finite, got ${pyRepr(values)}`);
+        if (v < 0 || v > 1) throw new Error(`${at} values must be in [0, 1], got ${pyRepr(values)}`);
+      }
+    }
+  }
+  return { temperature: [...temps], temperatureByOptions: { ...byOptions }, binningMap: binning as BinningMap | null };
+}
+
+/**
+ * Whether `raw` is not the number `clampTemperature` turned into `applied` (Python
+ * `common.temperature_rejected`): a bool, or anything that does not read as a number, always is.
+ */
+export function temperatureRejected(raw: unknown, applied: number): boolean {
+  if (typeof raw === "number" || typeof raw === "bigint") return Number(raw) !== applied;
+  if (typeof raw === "string" && raw.trim() !== "") return Number(raw) !== applied;
+  return true;
 }
 
 /**

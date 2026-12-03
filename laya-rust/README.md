@@ -369,6 +369,8 @@ calibration.
 | Feature | Default | Effect |
 |---|---|---|
 | `download` | on | Enables `ModelArtifacts::resolve`'s opt-in HTTP download via `ureq` (TLS through `ureq`'s default `rustls` backend — no system OpenSSL needed). Without it, `allow_download = true` returns a descriptive `LayaError::Download` instead of failing to compile a download path. |
+| `download-binaries` | on | Fetches a prebuilt CPU ONNX Runtime at build time. Forwards `ort`'s `download-binaries`, `tls-native` and `copy-dylibs`. |
+| `load-dynamic` | off | Forwards `ort`'s `load-dynamic`. No build-time download and no link against ONNX Runtime; the shared library is loaded at runtime. Turn default features off when enabling it. |
 | `cuda` | off | Forwards to `ort`'s `cuda` feature. Requires `LayaOptions::execution_provider = LayaExecutionProvider::Cuda` and a working CUDA/cuDNN install at runtime. |
 | `directml` | off | Forwards to `ort`'s `directml` feature (Windows only). Requires `LayaOptions::execution_provider = LayaExecutionProvider::DirectMl`. |
 
@@ -376,11 +378,43 @@ calibration.
 laya = { path = "...", features = ["cuda"] }
 ```
 
-`ort`'s default `download-binaries` feature fetches a prebuilt CPU ONNX Runtime at build time, so
-CPU inference needs no system install. `LayaOptions::execution_provider` defaults to
-`LayaExecutionProvider::Cpu`; requesting `Cuda` or `DirectMl` without the matching cargo feature
-returns `LayaError::Onnx` naming the missing feature, rather than a `Session::builder` failure with
-no context.
+A default build fetches a prebuilt CPU ONNX Runtime, so CPU inference needs no system install.
+`LayaOptions::execution_provider` defaults to `LayaExecutionProvider::Cpu`; requesting `Cuda` or
+`DirectMl` without the matching cargo feature returns `LayaError::Onnx` naming the missing feature,
+rather than a `Session::builder` failure with no context.
+
+Offline builds, and Windows with the GNU toolchain (there is no prebuilt binary for it), skip that
+download and load the library at runtime:
+
+```bash
+cargo build --no-default-features --features load-dynamic
+```
+
+```toml
+laya-onnx = { version = "0.1.0", default-features = false, features = ["load-dynamic"] }
+```
+
+Set `ORT_DYLIB_PATH` to the ONNX Runtime shared library before the first session is created
+(`libonnxruntime.so` on Linux, `libonnxruntime.dylib` on macOS, `onnxruntime.dll` on Windows).
+If it is unset, `ort` loads that filename from the dynamic linker path. `--no-default-features`
+also turns off `download`; list it next to `load-dynamic` if artifact download should stay on.
+
+The Rust SDK requires Rust 1.92 or later and uses ONNX Runtime API 27. Applications that load a
+shared library themselves can pass the resulting environment to each engine.
+
+```rust
+let environment = ort::init_from(runtime_path)?.build()?;
+let engine = LayaEngine::create(LayaOptions {
+    environment: Some(environment.clone()),
+    model_directory: Some(model_dir),
+    ..Default::default()
+})?;
+```
+
+After a failed `init_from`, retry with the corrected path in the same process. If you preload
+the library and leave the builder unbuilt, Laya can build its own default. If you build the
+environment yourself, supply the handle at least once. Laya retains its first environment for
+later calls that omit one, including after an engine is dropped.
 
 ---
 
@@ -742,7 +776,8 @@ cargo run --release -p laya-routing -- --model-root ../onnx
 
 ```bash
 cargo build
-cargo build --no-default-features    # download feature off
+cargo build --no-default-features    # `download` and `download-binaries` off
+cargo build --no-default-features --features load-dynamic  # runtime library via ORT_DYLIB_PATH
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
@@ -764,10 +799,16 @@ return, rather than failing — a machine with no exported checkpoints still get
 
 The advisory [Rust parity lane](../.github/workflows/rust.yml) runs on **every push and PR**,
 with no path filter. It is sharded per checkpoint (english, multilingual, typed-decisions, plus
-a router cell for the tests that load english and multilingual together). Each cell regenerates
+a router cell for the tests that load english and multilingual together), and each checkpoint
+again into `batch`, `long` and `rest` cells: the two slow replays (`predict_batch`,
+`predict_long`) get a cell each, and `rest` runs everything else. Each cell regenerates
 its own checkpoint's goldens, and the routing goldens, from the Python `laya/` at that commit
 using [`tools/regen_golden.py`](tools/regen_golden.py), then runs the Cargo tests with
-`LAYA_TEST_CHECKPOINTS` set to its checkpoints and its own `--min-passed` floor.
+`LAYA_TEST_CHECKPOINTS` set to its checkpoints and its own `--min-passed` floor. A cell records
+only the golden families it replays (`--family standard|batch|long`, repeatable, default all):
+`batch` and `long` are the success cases of those two replays, `standard` is everything else,
+every error case included. The case files of the other families are removed, and `meta.json`
+names the families that were recorded.
 Goldens are never cached; the exports are, per checkpoint. A `skip:` diagnostic or ignored test makes the lane red, even when
 Cargo counts a missing-model early return as a pass. Job-level `continue-on-error` keeps Python
 improvements unblocked; Rust drift needs a follow-up port. This workflow never publishes crates.

@@ -27,6 +27,7 @@ from laya.serve import (  # noqa: E402
     BATCH_BODY_ITEM_CONTROLS,
     BODY_CONTROLS,
     BODY_REFUSALS,
+    MEDIA_REFUSALS,
     DEFAULT_BODY_READ_TIMEOUT,
     DEFAULT_LOG_LEVEL,
     DEFAULT_MAX_TOKEN_BUDGET,
@@ -2031,10 +2032,13 @@ def test_uvicorn_dies_on_the_values_the_resolver_refuses():
     async def app():
         return None
 
-    for value in ("", " ", "verbose", "notset", "INFO "):
+    # uvicorn 0.45 started lowercasing the name; 0.27 to 0.44 (which laya allows) refuse "INFO".
+    lowercases = tuple(int(x) for x in uvicorn.__version__.split(".")[:2]) >= (0, 45)
+    refused = ("", " ", "verbose", "notset", "INFO ") + (() if lowercases else ("INFO",))
+    for value in refused:
         with pytest.raises(KeyError):
             uvicorn.Config(app, host="127.0.0.1", port=0, log_level=value)
-    for accepted in ("info", "warning", "INFO"):
+    for accepted in ("info", "warning") + (("INFO",) if lowercases else ()):
         uvicorn.Config(app, host="127.0.0.1", port=0, log_level=accepted)
 
 BATCH_REQ = {
@@ -2920,8 +2924,8 @@ def test_every_predict_control_is_forwarded_or_refused():
     from laya.router import Router
 
     taken = set(inspect.signature(Router.predict).parameters) - {"self", "state", "questions"}
-    declared = set(BODY_CONTROLS) | set(BODY_REFUSALS)
-    assert not set(BODY_CONTROLS) & set(BODY_REFUSALS)
+    declared = set(BODY_CONTROLS) | set(BODY_REFUSALS) | set(MEDIA_REFUSALS)
+    assert not set(BODY_CONTROLS) & set(BODY_REFUSALS) and not set(BODY_CONTROLS) & set(MEDIA_REFUSALS)
     assert taken == declared, "predict() takes %s; serve declares %s" % (
         sorted(taken), sorted(declared))
 
@@ -3052,7 +3056,8 @@ def test_a_hook_control_is_refused_not_dropped(monkeypatch, key):
     says that itself instead of answering as though the control had been honoured.
     """
     value = {"hooks": [], "on_predict_start": "cache", "on_predict_end": "audit",
-             "hooks_raise": False, "hooks_timeout": 5.0}[key]
+             "hooks_raise": False, "hooks_timeout": 5.0,
+             "image": "invoice.png", "audio": "call.wav", "video": "clip.mp4"}[key]
     client, fake = _budget_client(monkeypatch)
     r = client.post("/v1/systemone", json={**REQ, key: value})
     assert r.status_code == 422, r.text
@@ -3331,6 +3336,23 @@ def test_bad_control_on_batch_is_refused_before_inference(monkeypatch, key, valu
     assert not fake.batch_calls, "a refused body must not reach predict_batch"
 
 
+@pytest.mark.parametrize("key", MEDIA_REFUSALS)
+def test_media_is_refused_on_both_endpoints_with_a_pointer(monkeypatch, key):
+    """`image`, `audio` and `video` are `Router.predict` arguments since 0.4.25, so the single
+    endpoint has to say it cannot take them rather than forward a file name as a state; the batch
+    endpoint refuses them for the same reason. The answer names where media goes."""
+    client, fake = _budget_client(monkeypatch)
+    r = client.post("/v1/systemone", json={**REQ, key: "%s.bin" % key})
+    assert r.status_code == 422, r.text
+    assert key in r.json()["detail"] and "vegaml=True" in r.json()["detail"]
+    assert not fake.calls
+    client, fake = _batch_client(monkeypatch)
+    r = client.post("/v1/systemone/batch", json={**BATCH_REQ, key: "%s.bin" % key})
+    assert r.status_code == 422, r.text
+    assert key in r.json()["detail"] and "cannot be sent to this endpoint" in r.json()["detail"]
+    assert not fake.batch_calls
+
+
 @pytest.mark.parametrize("key", BODY_REFUSALS)
 def test_batch_hook_control_is_refused_not_dropped(monkeypatch, key):
     """The batch endpoint must honour the same refusal policy the single endpoint already states.
@@ -3341,7 +3363,8 @@ def test_batch_hook_control_is_refused_not_dropped(monkeypatch, key):
     reason they are on ``/v1/systemone``: they run inside the server process.
     """
     value = {"hooks": [], "on_predict_start": "cache", "on_predict_end": "audit",
-             "hooks_raise": False, "hooks_timeout": 5.0}[key]
+             "hooks_raise": False, "hooks_timeout": 5.0,
+             "image": "invoice.png", "audio": "call.wav", "video": "clip.mp4"}[key]
     client, fake = _batch_client(monkeypatch)
     r = client.post("/v1/systemone/batch", json={**BATCH_REQ, key: value})
     assert r.status_code == 422, r.text
@@ -5097,3 +5120,60 @@ def test_http_route_validation_and_failure_release_admission(monkeypatch, caplog
         assert failed.status_code == 500 and "private hook error" not in failed.text
         assert client.post("/v1/route", json=_ROUTE_REQ).status_code == 200
     assert len(fake.route_calls) == 1
+
+
+def _serve_logs(caplog):
+    return [r for r in caplog.records if r.name == "laya.serve" and r.levelno == logging.WARNING]
+
+
+def test_non_loopback_bind_without_a_key_warns_at_startup(monkeypatch, caplog):
+    """The default bind is 0.0.0.0 and `_authorized` answers True when no key is set, so say so."""
+    import uvicorn
+
+    from laya import serve
+
+    captured = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: captured.update(kwargs))
+    monkeypatch.setattr(serve, "create_app", lambda: None)
+    # an unset LAYA_HOST binds 0.0.0.0, and any other name can resolve to a routable address
+    for host, bound in ((None, "0.0.0.0"), ("laya-host", "laya-host")):
+        if host is None:
+            monkeypatch.delenv("LAYA_HOST", raising=False)
+        else:
+            monkeypatch.setenv("LAYA_HOST", host)
+        for key in (None, ""):  # a blank LAYA_API_KEY is "not set", the same reading create_app gives it
+            if key is None:
+                monkeypatch.delenv("LAYA_API_KEY", raising=False)
+            else:
+                monkeypatch.setenv("LAYA_API_KEY", key)
+            caplog.clear()
+            captured.clear()
+            with caplog.at_level(logging.WARNING, logger="laya.serve"):
+                serve.main()
+            logs = _serve_logs(caplog)
+            assert len(logs) == 1, (host, key, [r.getMessage() for r in caplog.records])
+            message = logs[0].getMessage()
+            assert bound in message and "LAYA_API_KEY" in message
+            assert "\n" not in message
+            assert captured["host"] == bound
+
+
+def test_loopback_bind_without_a_key_does_not_warn(monkeypatch, caplog):
+    from laya import serve
+
+    monkeypatch.delenv("LAYA_API_KEY", raising=False)
+    for host in ("127.0.0.1", "::1", "localhost"):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="laya.serve"):
+            serve._warn_if_open_bind(host)
+        assert _serve_logs(caplog) == [], host
+
+
+def test_non_loopback_bind_with_a_key_does_not_warn_and_never_logs_it(monkeypatch, caplog):
+    from laya import serve
+
+    monkeypatch.setenv("LAYA_API_KEY", "test-key-value")
+    with caplog.at_level(logging.DEBUG, logger="laya.serve"):
+        serve._warn_if_open_bind("0.0.0.0")
+    assert _serve_logs(caplog) == []
+    assert "test-key-value" not in caplog.text
